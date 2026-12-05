@@ -75,6 +75,8 @@ static ngx_int_t ngx_http_xngin_var_rtt(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_us(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_xngin_var_tap(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_cache(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_ja4(ngx_http_request_t *r,
@@ -312,7 +314,7 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_status"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
+      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS|NGX_CONF_TAKE1,
       ngx_http_xngin_status_loc,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
@@ -403,6 +405,10 @@ static ngx_http_variable_t ngx_http_xngin_vars[] = {
 
     { ngx_string("xngin_cache"), NULL,
       ngx_http_xngin_var_cache, 0,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("xngin_tap"), NULL,
+      ngx_http_xngin_var_tap, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
     { ngx_string("xngin_ja4"), NULL,
@@ -740,6 +746,65 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
 /* ---------- directive handlers ---------- */
 
+/* s is valid UTF-8 (no overlong forms, surrogates or code points past
+   U+10FFFF): group names and server addresses go into xngin_status as
+   they are, and JSON and Prometheus text are UTF-8 */
+static ngx_uint_t
+ngx_http_xngin_utf8_valid(ngx_str_t *s)
+{
+    u_char      *p, *last;
+    uint32_t     u, min;
+    ngx_uint_t   n;
+
+    p = s->data;
+    last = p + s->len;
+
+    while (p < last) {
+        u = *p++;
+
+        if (u < 0x80) {
+            continue;
+        }
+
+        if (u >= 0xc2 && u <= 0xdf) {
+            n = 1;
+            u &= 0x1f;
+            min = 0x80;
+
+        } else if (u >= 0xe0 && u <= 0xef) {
+            n = 2;
+            u &= 0x0f;
+            min = 0x800;
+
+        } else if (u >= 0xf0 && u <= 0xf4) {
+            n = 3;
+            u &= 0x07;
+            min = 0x10000;
+
+        } else {
+            return 0;
+        }
+
+        if ((size_t) (last - p) < n) {
+            return 0;
+        }
+
+        while (n--) {
+            if ((*p & 0xc0) != 0x80) {
+                return 0;
+            }
+            u = (u << 6) | (*p++ & 0x3f);
+        }
+
+        if (u < min || u > 0x10ffff || (u >= 0xd800 && u <= 0xdfff)) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+
 static char *
 ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -758,6 +823,10 @@ ngx_http_xngin_agent_group(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     value = cf->args->elts;
+
+    if (!ngx_http_xngin_utf8_valid(&value[1])) {
+        return "name is not valid UTF-8";
+    }
 
     if (ngx_http_xngin_group_find(mmcf, &value[1])) {
         return "duplicate xngin agent group";
@@ -826,6 +895,10 @@ ngx_http_xngin_agent_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     if (ngx_strcmp(value[0].data, "server") == 0) {
+        if (!ngx_http_xngin_utf8_valid(&value[1])) {
+            return "xngin: server address is not valid UTF-8";
+        }
+
         a = ngx_array_push(&g->agents);
         if (a == NULL) {
             return NGX_CONF_ERROR;
@@ -1620,14 +1693,30 @@ ngx_http_xngin_header_add(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-/* xngin_status: stub_status-style content handler */
+/* xngin_status [json|prometheus]: stub_status-style content handler */
 static char *
 ngx_http_xngin_status_loc(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
+    ngx_str_t                *value;
     ngx_http_core_loc_conf_t *clcf;
 
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
     clcf->handler = ngx_http_xngin_status_handler;
+
+    if (cf->args->nelts == 1) {
+        return NGX_CONF_OK;
+    }
+
+    value = cf->args->elts;
+
+    if (ngx_strcmp(value[1].data, "prometheus") == 0) {
+        clcf->handler = ngx_http_xngin_status_prom_handler;
+
+    } else if (ngx_strcmp(value[1].data, "json") != 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid parameter \"%V\"", &value[1]);
+        return NGX_CONF_ERROR;
+    }
 
     return NGX_CONF_OK;
 }
@@ -1721,6 +1810,10 @@ ngx_http_xngin_init(ngx_conf_t *cf)
     }
 
     if (ngx_http_xngin_check_conns(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_xngin_stats_zone_add(cf, mmcf) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -1842,6 +1935,9 @@ ngx_http_xngin_init_process(ngx_cycle_t *cycle)
         return NGX_OK;
     }
 
+    /* before the conns exist: they publish into the slots */
+    ngx_http_xngin_gauges_claim(mmcf, cycle);
+
     return ngx_http_xngin_conn_init_worker(mmcf, cycle);
 }
 
@@ -1857,6 +1953,7 @@ ngx_http_xngin_exit_process(ngx_cycle_t *cycle)
     }
 
     ngx_http_xngin_conn_free_worker(mmcf, cycle);
+    ngx_http_xngin_gauges_release(mmcf);
 }
 
 
@@ -2539,7 +2636,7 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             }
 
             ngx_http_xngin_park(ctx, g);
-            g->held++;
+            (void) ngx_http_xngin_stat_inc(&g->stats->held);
 
         } else if (rc != NGX_OK) {
             ngx_str_set(&ctx->error, "down");
@@ -2547,7 +2644,7 @@ ngx_http_xngin_advance(ngx_http_request_t *r, ngx_http_xngin_ctx_t *ctx,
             if (ctx->async) {
                 /* shed the notify — every conn is full, down, or over
                    its send-queue high-water; count it for status */
-                g->shed++;
+                (void) ngx_http_xngin_stat_inc(&g->stats->shed);
                 ctx->step++;   /* async can't block — move on */
                 continue;
             }
@@ -3079,6 +3176,47 @@ ngx_http_xngin_var_us(ngx_http_request_t *r,
 
     v->len = ngx_sprintf(p, "%L", *field) - p;
     v->data = p;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+/* the response tap's outcome so far (ngx_http_xngin_tap_e); not found
+   without a tap.  Read from the ctx of the request it is evaluated on:
+   taps run on the main request only, so a subrequest (or a request
+   whose ctx an internal redirect cleared) has none */
+static ngx_int_t
+ngx_http_xngin_var_tap(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_xngin_ctx_t  *ctx = ngx_http_xngin_get_ctx(r, v);
+    ngx_str_t             *s;
+
+    static ngx_str_t  names[] = {
+        ngx_null_string,                /* NGX_HTTP_XNGIN_TAP_NONE */
+        ngx_string("dropped"),
+        ngx_string("sent"),
+        ngx_string("aborted"),
+        ngx_string("done"),             /* + NGX_HTTP_XNGIN_TRUNC_* */
+        ngx_string("trunc_cap"),
+        ngx_string("trunc_file"),
+        ngx_string("trunc_queue"),
+        ngx_string("trunc_timeout")
+    };
+
+    if (ctx == NULL || ctx->tap_outcome == NGX_HTTP_XNGIN_TAP_NONE
+        || ctx->tap_outcome >= sizeof(names) / sizeof(names[0]))
+    {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    s = &names[ctx->tap_outcome];
+
+    v->data = s->data;
+    v->len = s->len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;
