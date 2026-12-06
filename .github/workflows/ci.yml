@@ -34,13 +34,17 @@ jobs:
           # v3/QUIC intentionally absent: ubuntu-latest's OpenSSL 3.0
           # has no QUIC TLS API, so --with-http_v3_module won't
           # configure. h3 tests skip themselves (stacklib.HAVE_H3).
+          # threads, file AIO and the debug log: the aio threads/on
+          # cases and the tests that count file reads in the debug log
+          # skip without them.
           ./configure --add-dynamic-module=$GITHUB_WORKSPACE/module \
                       --with-http_ssl_module --with-http_v2_module \
                       --with-http_slice_module \
                       --with-http_auth_request_module \
+                      --with-threads --with-file-aio --with-debug \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard
+      - run: pip install pytest brotli zstandard h2
       - env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
           XNGIN_MODULE_SO: ${{ github.workspace }}/nginx-1.31.8/objs/ngx_http_xngin_module.so
@@ -86,7 +90,7 @@ jobs:
                       --with-http_auth_request_module \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard
+      - run: pip install pytest brotli zstandard h2
       - env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/${{ matrix.bin }}
           XNGIN_MODULE_SO: ${{ github.workspace }}/${{ matrix.src }}/objs/ngx_http_xngin_module.so
@@ -125,7 +129,7 @@ jobs:
                       --with-ld-opt='--coverage' \
                       --prefix=$PWD/../install
           make -j"$(nproc)" && make install
-      - run: pip install pytest brotli zstandard 'gcovr==8.*'
+      - run: pip install pytest brotli zstandard h2 'gcovr==8.*'
       - name: integration tests (counters only)
         env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
@@ -191,7 +195,7 @@ jobs:
                    | sed 's/-fno-sanitize=nonnull-attribute//')
           rm -f objs/addon/module/*.o objs/ngx_http_xngin_module.so
           make -f objs/Makefile modules CFLAGS="$cflags"
-      - run: pip install pytest brotli zstandard
+      - run: pip install pytest brotli zstandard h2
       - name: integration tests under ASan + UBSan
         env:
           XNGIN_NGINX_BIN: ${{ github.workspace }}/install/sbin/nginx
@@ -294,5 +298,5 @@ jobs:
         with:
           path: ${{ env.XNGIN_AWSLC_WORK }}/awslc-install
           key: ${{ steps.awslc-cache.outputs.cache-primary-key }}
-      - run: pip install pytest brotli zstandard
+      - run: pip install pytest brotli zstandard h2
       - run: python3 -m pytest test/cases -q -rfExX

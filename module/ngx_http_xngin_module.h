@@ -361,6 +361,8 @@ struct ngx_http_xngin_conn_s {
     unsigned                attempt_failed:1; /* last attempt ended
                                              before AGENT_HELLO: later
                                              attempts hold no requests */
+    unsigned                reset:1;      /* close on the posted event
+                                             (conn_reset) */
 };
 
 #define XNAP_MAX_ADDRS          8
@@ -497,6 +499,8 @@ struct ngx_http_xngin_ctx_s {
                                                 body_post/resp_collect */
     unsigned                  resp_body_done:1; /* upstream finished the
                                                 response body */
+    unsigned                  resp_upstream_live:1; /* held at a live
+                                                upstream connection */
     unsigned                  resp_logged:1;   /* a response verdict set
                                                 the log fields; an async
                                                 request verdict keeps
@@ -802,6 +806,7 @@ ngx_int_t   ngx_http_xngin_conn_pkt_stage(ngx_http_xngin_conn_t *c,
 
 void        ngx_http_xngin_conn_flush_conn(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_conn_post(ngx_http_xngin_conn_t *c);
+void        ngx_http_xngin_conn_reset(ngx_http_xngin_conn_t *c);
 void        ngx_http_xngin_pkt_discard(ngx_http_xngin_conn_t *c,
                 ngx_xnap_pkt_t *pkt);
 void        ngx_http_xngin_stream_add(ngx_http_xngin_conn_t *c, uint64_t sid,
@@ -894,6 +899,7 @@ ngx_int_t   ngx_http_xngin_resp_release(ngx_http_xngin_ctx_t *ctx,
                 ngx_chain_t *body);
 void        ngx_http_xngin_resp_finish(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_resp_abort(ngx_http_xngin_ctx_t *ctx);
+ngx_int_t   ngx_http_xngin_resp_entry_handler(ngx_http_request_t *r);
 
 /* ---------- tls ---------- */
 
