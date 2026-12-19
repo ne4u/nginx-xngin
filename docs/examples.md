@@ -324,7 +324,10 @@ Notes:
   ids), `waf_decode=capped` on an allow or rule verdict for a response
   body cut at the decode cap, and `score` (accumulated anomaly score) — under
   `SecRuleEngine DetectionOnly` requests are allowed but `waf_rules`
-  still lists what would have fired.
+  still lists what would have fired. A request flagged
+  `headers-truncated` or `body-truncated` is denied 403 (`crs-waf:
+  request headers truncated` / `... body truncated`), DetectionOnly
+  included: its rules could not see the whole request.
 - Response bodies arrive as wire bytes; the agent decodes
   `Content-Encoding` (gzip/deflate/br/zstd) itself, up to
   `--max-decoded BYTES` (default 1 MiB; 0 is refused). The cap applies
@@ -509,7 +512,10 @@ http {
 ```
 
 The request step may use leak_watch's group too: it allows every
-request at its NOTIFY, unscanned, and takes no request body.
+request at its NOTIFY, unscanned, and takes no request body. A request
+head over that agent's frame cap is still denied 400 by default, as
+`xngin_fail open` does not cover it; add `xngin_head_uninspectable
+pass;` when the request step inspects nothing.
 
 Result: under `--action deny` a response whose decoded body contains a
 list entry within the first `--max-decoded` bytes gets the deny status
