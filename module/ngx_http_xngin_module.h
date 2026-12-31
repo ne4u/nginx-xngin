@@ -121,6 +121,21 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      HTTP/2 header block split into CONTINUATION
  *                      frames, a hit each; the connection has no
  *                      h2-fp and fp-skipped lists it
+ *   resp_cond          the conditions of the xngin_response_group lines:
+ *                      one hit for the copy of the variables made before
+ *                      the first condition of a response, then one per
+ *                      condition evaluated.  Without the copy no
+ *                      condition is evaluated, all of them fail
+ *   resp_state         no memory for the module's state of a response: a
+ *                      hit for the request's ctx where the header
+ *                      filter of a location that may hold makes one (no
+ *                      request step ran, such as before a `return`),
+ *                      then one for the ctx of the response's stream (a
+ *                      hold, a tap, the fail policy's answer).  A
+ *                      response that would be held, or answered by the
+ *                      fail policy, passes under the line's fail=open;
+ *                      close ends the request.  A response that would
+ *                      be tapped passes without a tap
  */
 #if (XNGIN_FAULT)
 
@@ -133,6 +148,8 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_HDR_EDIT           5
 #define XNGIN_FAULT_MATERIALIZE        6
 #define XNGIN_FAULT_H2FP_BLOCK         7
+#define XNGIN_FAULT_RESP_COND          8
+#define XNGIN_FAULT_RESP_STATE         9
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -252,9 +269,11 @@ ngx_uint_t ngx_http_xngin_fault_hit(ngx_uint_t site, ngx_uint_t frame);
 #define XNAP_PKT_NCLASS         6   /* freelist size classes */
 #define XNAP_RBUF_SIZE          65536
 #define XNAP_MAX_WEIGHT         256  /* server weight= upper bound */
-#define XNAP_MAX_TIMEOUT        600000 /* xngin_timeout and step timeout=
-                                          bound, ms: a step timeout also
-                                          covers a streamed upload */
+#define XNAP_MAX_TIMEOUT        600000 /* bound of xngin_timeout and of
+                                          timeout= (xngin_group,
+                                          xngin_response_group), ms: a
+                                          step timeout also covers a
+                                          streamed upload */
 #define XNAP_MAX_PONG_MISSES    2
 #define XNAP_RECONNECT_DELAY    1000
 
@@ -570,6 +589,7 @@ typedef struct ngx_http_xngin_conn_s  ngx_http_xngin_conn_t;
 typedef struct ngx_http_xngin_agent_s ngx_http_xngin_agent_t;
 typedef struct ngx_http_xngin_group_s ngx_http_xngin_group_t;
 typedef struct ngx_http_xngin_tap_hook_s ngx_http_xngin_tap_hook_t;
+typedef struct ngx_http_xngin_resp_line_s ngx_http_xngin_resp_line_t;
 
 typedef struct ngx_xnap_pkt_s {
     struct ngx_xnap_pkt_s *next;
@@ -765,8 +785,9 @@ typedef struct {
     ngx_http_xngin_stat_t    tap_trunc_queue; /* a frame dropped at the
                                                  tap share of the send
                                                  queue */
-    ngx_http_xngin_stat_t    tap_trunc_timeout; /* xngin_tap_timeout ran
-                                                 out */
+    ngx_http_xngin_stat_t    tap_trunc_timeout; /* xngin_tap_timeout, or
+                                                 the line's timeout=,
+                                                 ran out */
     ngx_http_xngin_stat_t    tap_dropped; /* ... shed, never opened: no
                                              conn with caps and room, or
                                              NOTIFY encode failure */
@@ -1116,6 +1137,11 @@ struct ngx_http_xngin_ctx_s {
                                                 declared rest of the
                                                 frame (conn_pkt_stage) */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
+    ngx_http_xngin_resp_line_t *line;        /* the line this stream was
+                                                started for, when is_resp:
+                                                its group, timeout and fail
+                                                policy (configuration
+                                                memory, never NULL) */
     ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
     ngx_chain_t              *resp_held;
     ngx_chain_t             **resp_held_tail;
@@ -1217,6 +1243,30 @@ typedef struct {
     ngx_uint_t                mode;      /* NGX_CONF_UNSET_UINT: inherit */
 } ngx_http_xngin_step_t;
 
+/* one `xngin_response_group name [params]` line as written.  A level
+   without lines of its own inherits the whole array and resolves it
+   again: never write to a line after the parser */
+typedef struct {
+    ngx_str_t                 group_name;
+    ngx_uint_t                mode;      /* XNAP_MODE_*; NGX_CONF_UNSET_UINT:
+                                            from xngin_response */
+    ngx_msec_t                timeout;   /* NGX_CONF_UNSET_MSEC: inherit */
+    ngx_uint_t                fail;      /* NGX_CONF_UNSET_UINT: inherit */
+    ngx_http_complex_value_t *cond;      /* if=; NULL: every response */
+    ngx_uint_t                brk;       /* break */
+} ngx_http_xngin_resp_conf_t;
+
+/* a line in effect in a location, everything resolved at merge */
+struct ngx_http_xngin_resp_line_s {
+    ngx_http_xngin_group_t   *group;
+    ngx_uint_t                mode;      /* XNAP_MODE_*: blocking = hold,
+                                            async = tap */
+    ngx_msec_t                timeout;   /* the hold's or the tap's */
+    ngx_uint_t                fail;      /* XNAP_FAIL_*; hold only */
+    ngx_http_complex_value_t *cond;
+    ngx_uint_t                brk;
+};
+
 typedef struct {
     ngx_flag_t                enable;
     ngx_str_t                 group_name;
@@ -1225,8 +1275,23 @@ typedef struct {
     ngx_array_t              *groups;      /* ngx_http_xngin_group_t* —
                                               every group the steps can
                                               reach; scopes CONTROL bans */
-    ngx_str_t                 response_group_name;
-    ngx_http_xngin_group_t   *response_group;
+    ngx_array_t              *resp_conf;   /* ngx_http_xngin_resp_conf_t:
+                                              the lines as written here or
+                                              inherited; empty after
+                                              `xngin_response_group "";` */
+    ngx_array_t              *resp_lines;  /* ngx_http_xngin_resp_line_t:
+                                              the lines in effect; NULL:
+                                              none */
+    ngx_http_xngin_resp_line_t *range_line; /* the first blocking line in
+                                              effect (a copy), fail close
+                                              if any such line has it;
+                                              NULL: none */
+    ngx_uint_t                resp_cancelled; /* `xngin_response off` over
+                                              inherited lines */
+    ngx_uint_t                resp_may_hold; /* a blocking line, also one
+                                              not in effect for want of
+                                              xngin_enable or
+                                              xngin_group */
     ngx_uint_t                mode;
     ngx_msec_t                timeout;
     ngx_uint_t                fail;
@@ -1239,8 +1304,6 @@ typedef struct {
     ngx_flag_t                upload_drain;
     ngx_uint_t                response;      /* XNAP_RESP_* */
     ngx_msec_t                tap_timeout;   /* xngin_tap_timeout */
-    ngx_array_t              *res_types_keys;
-    ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;
     ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
     ngx_uint_t                res_range;     /* XNAP_RESRANGE_* */
@@ -1609,8 +1672,8 @@ void        ngx_http_xngin_repl_drop(ngx_http_xngin_conn_t *c,
 void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_req_deny_done(ngx_http_xngin_ctx_t *ctx);
 ngx_uint_t  ngx_http_xngin_committed(ngx_http_xngin_ctx_t *ctx);
-ngx_uint_t  ngx_http_xngin_fail_policy(ngx_http_xngin_loc_conf_t *lcf,
-                ngx_http_xngin_ctx_t *ctx, const char *err);
+ngx_uint_t  ngx_http_xngin_fail_policy(ngx_http_xngin_ctx_t *ctx,
+                const char *err);
 ngx_uint_t  ngx_http_xngin_repl_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid);
 void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);

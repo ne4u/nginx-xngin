@@ -39,8 +39,10 @@ static char *ngx_http_xngin_res_oversize(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static char *ngx_http_xngin_res_range(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
-static char *ngx_http_xngin_res_types(ngx_conf_t *cf,
-    ngx_command_t *cmd, void *conf);
+static char *ngx_http_xngin_response_set(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
 static char *ngx_http_xngin_cache_key_set(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_xngin_tls_deny_add(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -84,6 +86,8 @@ static ngx_int_t ngx_http_xngin_var_rtt(ngx_http_request_t *r,
 static ngx_int_t ngx_http_xngin_var_us(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_tap(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_xngin_var_res_media_type(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_xngin_var_cache(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
@@ -176,10 +180,11 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_response_group"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
-      ngx_conf_set_str_slot,
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
+      |NGX_CONF_1MORE,
+      ngx_http_xngin_resp_group_set,
       NGX_HTTP_LOC_CONF_OFFSET,
-      offsetof(ngx_http_xngin_loc_conf_t, response_group_name),
+      0,
       NULL },
 
     { ngx_string("xngin_mode"),
@@ -253,19 +258,12 @@ static ngx_command_t ngx_http_xngin_commands[] = {
       NULL },
 
     { ngx_string("xngin_response"),
-      NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
-      ngx_conf_set_enum_slot,
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
+      |NGX_CONF_TAKE1,
+      ngx_http_xngin_response_set,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_xngin_loc_conf_t, response),
       &ngx_http_xngin_response_modes },
-
-    { ngx_string("xngin_response_types"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
-      |NGX_CONF_1MORE,
-      ngx_http_xngin_res_types,
-      NGX_HTTP_LOC_CONF_OFFSET,
-      offsetof(ngx_http_xngin_loc_conf_t, res_types_keys),
-      NULL },
 
     { ngx_string("xngin_res_body_max"),
       NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
@@ -440,6 +438,10 @@ static ngx_http_variable_t ngx_http_xngin_vars[] = {
 
     { ngx_string("xngin_tap"), NULL,
       ngx_http_xngin_var_tap, 0,
+      NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("xngin_response_media_type"), NULL,
+      ngx_http_xngin_var_res_media_type, 0,
       NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
     { ngx_string("xngin_ja4"), NULL,
@@ -638,6 +640,295 @@ ngx_http_xngin_group_resolver(ngx_conf_t *cf, ngx_http_xngin_group_t *g)
 }
 
 
+/* the checks between the lines in effect.  A line without "break" may
+   match together with a later line: only one group takes a response,
+   so both must name the same one.  `here`: the lines are written on
+   this level, warn about those that can never match.  Such a line stays
+   in effect: a blocking one has set resp_may_hold and range_line */
+static char *
+ngx_http_xngin_check_resp_lines(ngx_conf_t *cf, ngx_array_t *lines,
+    ngx_uint_t here)
+{
+    ngx_uint_t                   i, dead;
+    ngx_http_xngin_group_t      *g;
+    ngx_http_xngin_resp_line_t  *ln;
+
+    ln = lines->elts;
+    g = NULL;               /* the group of the lines without "break" */
+    dead = 0;               /* a line without a condition was seen */
+
+    for (i = 0; i < lines->nelts; i++) {
+        if (g != NULL && g != ln[i].group) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "xngin: \"xngin_response_group %V\" "
+                               "without \"break\" is followed by a "
+                               "line of group \"%V\": add \"break\" "
+                               "to the line of \"%V\"",
+                               &g->name, &ln[i].group->name,
+                               &g->name);
+            return NGX_CONF_ERROR;
+        }
+
+        if (dead && here) {
+            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                               "xngin: \"xngin_response_group %V\" never "
+                               "matches: a line before it takes every "
+                               "response%s", &ln[i].group->name,
+                               ln[i].mode == XNAP_MODE_BLOCKING
+                               ? "; it still counts as a line that may "
+                                 "hold one" : "");
+        }
+
+        if (!ln[i].brk) {
+            g = ln[i].group;
+        }
+
+        /* the later lines are all of its group, or it has "break" */
+        if (ln[i].cond == NULL) {
+            dead = 1;
+        }
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+/* the group an xngin_group or xngin_response_group line names, with the
+   resolver of this level */
+static ngx_http_xngin_group_t *
+ngx_http_xngin_conf_group(ngx_conf_t *cf,
+    ngx_http_xngin_main_conf_t *mmcf, ngx_str_t *name)
+{
+    ngx_http_xngin_group_t  *g;
+
+    g = ngx_http_xngin_group_find(mmcf, name);
+    if (g == NULL) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "xngin: unknown agent group \"%V\"", name);
+        return NULL;
+    }
+
+    ngx_http_xngin_group_resolver(cf, g);
+
+    return g;
+}
+
+
+/* a line in effect from the line as written, with this level's values
+   for what it leaves out; a blocking one also counts for range_line */
+static ngx_int_t
+ngx_http_xngin_add_resp_line(ngx_conf_t *cf, ngx_http_xngin_loc_conf_t *conf,
+    ngx_http_xngin_resp_conf_t *rc, ngx_http_xngin_group_t *g,
+    ngx_uint_t mode)
+{
+    ngx_http_xngin_resp_line_t  *ln;
+
+    if (conf->resp_lines == NULL) {
+        conf->resp_lines = ngx_array_create(cf->pool, 2,
+                                          sizeof(ngx_http_xngin_resp_line_t));
+        if (conf->resp_lines == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    ln = ngx_array_push(conf->resp_lines);
+    if (ln == NULL) {
+        return NGX_ERROR;
+    }
+
+    ln->group = g;
+    ln->mode = mode;
+    ln->cond = rc->cond;
+    ln->brk = rc->brk;
+    ln->timeout = rc->timeout;
+    if (ln->timeout == NGX_CONF_UNSET_MSEC) {
+        ln->timeout = (mode == XNAP_MODE_BLOCKING) ? conf->timeout
+                                                   : conf->tap_timeout;
+    }
+    ln->fail = (rc->fail != NGX_CONF_UNSET_UINT) ? rc->fail : conf->fail;
+
+    if (mode != XNAP_MODE_BLOCKING) {
+        return NGX_OK;
+    }
+
+    g->blocking = 1;
+
+    if (conf->range_line == NULL) {
+        conf->range_line = ngx_palloc(cf->pool,
+                                      sizeof(ngx_http_xngin_resp_line_t));
+        if (conf->range_line == NULL) {
+            return NGX_ERROR;
+        }
+        *conf->range_line = *ln;
+
+    } else if (ln->fail == XNAP_FAIL_CLOSE) {
+        conf->range_line->fail = XNAP_FAIL_CLOSE;
+    }
+
+    return NGX_OK;
+}
+
+
+/* the lines in effect on this level from those written here or
+   inherited, after the merge of everything they take defaults from.
+   No line at all: the first xngin_group, as xngin_response says */
+static char *
+ngx_http_xngin_merge_resp_lines(ngx_conf_t *cf,
+    ngx_http_xngin_main_conf_t *mmcf, ngx_http_xngin_loc_conf_t *prev,
+    ngx_http_xngin_loc_conf_t *conf, ngx_uint_t resp_here)
+{
+    ngx_str_t                   *idle;
+    ngx_uint_t                   i, n, mode, here, own_mode, first, idle_on;
+    ngx_http_core_loc_conf_t    *clcf;
+    ngx_http_xngin_group_t      *g;
+    ngx_http_xngin_resp_conf_t  *rc, dflt;
+
+    here = (conf->resp_conf != NULL && conf->resp_conf->nelts != 0);
+
+    if (conf->resp_conf != NULL) {
+        conf->resp_cancelled = 0;
+
+    } else {
+        conf->resp_conf = prev->resp_conf;
+        conf->resp_cancelled = resp_here ? (conf->response == XNAP_RESP_OFF)
+                                         : prev->resp_cancelled;
+    }
+
+    first = (conf->resp_conf == NULL || conf->resp_conf->nelts == 0);
+
+    if (first) {
+        if (conf->response == XNAP_RESP_OFF) {
+            return NGX_CONF_OK;
+        }
+
+        ngx_memzero(&dflt, sizeof(ngx_http_xngin_resp_conf_t));
+        dflt.mode = NGX_CONF_UNSET_UINT;
+        dflt.timeout = NGX_CONF_UNSET_MSEC;
+        dflt.fail = NGX_CONF_UNSET_UINT;
+        rc = &dflt;
+        n = 1;
+
+    } else {
+        rc = conf->resp_conf->elts;
+        n = conf->resp_conf->nelts;
+    }
+
+    own_mode = 0;           /* lines with mode= */
+    idle_on = 0;            /* xngin_response on without effect */
+    idle = NULL;            /* the group of the first mode=blocking line
+                               without effect */
+
+    for (i = 0; i < n; i++) {
+        mode = rc[i].mode;
+
+        if (mode != NGX_CONF_UNSET_UINT) {
+            if (conf->resp_cancelled) {
+                continue;
+            }
+            own_mode++;
+
+        } else if (conf->response == XNAP_RESP_OFF) {
+            /* not in effect.  Under request inspection its group has to
+               exist all the same and gets this level's resolver, which
+               may be the only one it has */
+            if (conf->enable && conf->steps
+                && ngx_http_xngin_conf_group(cf, mmcf, &rc[i].group_name)
+                   == NULL)
+            {
+                return NGX_CONF_ERROR;
+            }
+            continue;
+
+        } else {
+            mode = (conf->response == XNAP_RESP_ON) ? XNAP_MODE_BLOCKING
+                                                    : XNAP_MODE_ASYNC;
+        }
+
+        if (mode == XNAP_MODE_BLOCKING) {
+            conf->resp_may_hold = 1;
+
+            /* a tap needs no xngin_group; hold mode does */
+            if (!conf->enable || conf->steps == NULL) {
+                if (rc[i].mode == NGX_CONF_UNSET_UINT) {
+                    idle_on = 1;
+                } else if (idle == NULL) {
+                    idle = &rc[i].group_name;
+                }
+                continue;
+            }
+        }
+
+        if (first) {
+            g = conf->group;
+            if (g == NULL) {
+                continue;
+            }
+
+        } else {
+            g = ngx_http_xngin_conf_group(cf, mmcf, &rc[i].group_name);
+            if (g == NULL) {
+                return NGX_CONF_ERROR;
+            }
+        }
+
+        if (ngx_http_xngin_add_resp_line(cf, conf, &rc[i], g, mode)
+            != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    if (conf->resp_lines != NULL
+        && ngx_http_xngin_check_resp_lines(cf, conf->resp_lines, here)
+           != NGX_CONF_OK)
+    {
+        return NGX_CONF_ERROR;
+    }
+
+    /* warn, don't fail: nested locations may complete the config.
+       Locations only, where the directives are written: a location or
+       an "if" block that inherits them says nothing */
+    clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+
+    if ((!here && !resp_here) || clcf->name.len == 0) {
+        return NGX_CONF_OK;
+    }
+
+    if (first && conf->steps == NULL) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "xngin: \"xngin_response\" has no effect "
+                           "in this location: no \"xngin_group\" or "
+                           "\"xngin_response_group\"");
+
+    } else if (idle_on) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "xngin: \"xngin_response on\" has no "
+                           "effect in this location: it needs \"%s\" "
+                           "(\"xngin_response async\" taps without it)",
+                           conf->enable ? "xngin_group" : "xngin_enable on");
+
+    } else if (idle != NULL) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "xngin: \"mode=blocking\" of "
+                           "\"xngin_response_group %V\" has no effect in "
+                           "this location: it needs \"%s\" (\"mode=async\" "
+                           "taps without it)", idle,
+                           conf->enable ? "xngin_group" : "xngin_enable on");
+    }
+
+    /* under an outer `xngin_response off` it turns the lines on again */
+    if (resp_here && !here && own_mode == n && !prev->resp_cancelled) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "xngin: \"xngin_response\" has no effect in "
+                           "this location: every inherited "
+                           "\"xngin_response_group\" has its own "
+                           "\"mode=\"");
+    }
+
+    return NGX_CONF_OK;
+}
+
+
 static char *
 ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
@@ -647,7 +938,7 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_core_loc_conf_t   *clcf;
     ngx_uint_t                  resp_here, tap;
 
-    /* before the merge: was xngin_response written in this location */
+    /* before the merge: was xngin_response written on this level */
     resp_here = (conf->response != NGX_CONF_UNSET_UINT);
 
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
@@ -669,19 +960,6 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_msec_value(conf->tap_timeout, prev->tap_timeout,
                               XNAP_TAP_TIMEOUT);
 
-    /* xngin_response_types unset at every level: all types, as "*" */
-    if (conf->res_types_keys == NULL && prev->res_types_keys == NULL
-        && prev->res_types.buckets == NULL)
-    {
-        conf->res_types_keys = (void *) -1;
-    }
-
-    if (ngx_http_merge_types(cf, &conf->res_types_keys, &conf->res_types,
-                             &prev->res_types_keys, &prev->res_types, NULL)
-        != NGX_CONF_OK)
-    {
-        return NGX_CONF_ERROR;
-    }
     ngx_conf_merge_size_value(conf->res_body_max, prev->res_body_max,
                               64 * 1024);
     ngx_conf_merge_uint_value(conf->res_oversize, prev->res_oversize,
@@ -695,8 +973,6 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_ptr_value(conf->hdr_exclude, prev->hdr_exclude, NULL);
     ngx_conf_merge_value(conf->internal_req, prev->internal_req, 1);
     ngx_conf_merge_ptr_value(conf->steps, prev->steps, NULL);
-    ngx_conf_merge_str_value(conf->response_group_name,
-                             prev->response_group_name, "");
 
     /* resolve group names → group pointers */
     mmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_xngin_module);
@@ -716,16 +992,11 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         ngx_uint_t               s;
 
         for (s = 0; s < conf->steps->nelts; s++) {
-            st[s].group = ngx_http_xngin_group_find(mmcf,
+            st[s].group = ngx_http_xngin_conf_group(cf, mmcf,
                                                     &st[s].group_name);
             if (st[s].group == NULL) {
-                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                                   "xngin: unknown agent group \"%V\"",
-                                   &st[s].group_name);
                 return NGX_CONF_ERROR;
             }
-
-            ngx_http_xngin_group_resolver(cf, st[s].group);
 
             if (conf->enable) {
                 st[s].group->blocking = 1;
@@ -753,50 +1024,10 @@ ngx_http_xngin_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         conf->group_name = st[0].group_name;
     }
 
-    /* a tap needs no xngin_group; hold mode does, as before */
-    if (conf->response_group_name.len
-        && (tap || (conf->enable && conf->steps)))
+    if (ngx_http_xngin_merge_resp_lines(cf, mmcf, prev, conf, resp_here)
+        != NGX_CONF_OK)
     {
-        conf->response_group =
-            ngx_http_xngin_group_find(mmcf, &conf->response_group_name);
-        if (conf->response_group == NULL) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "xngin: unknown agent group \"%V\"",
-                               &conf->response_group_name);
-            return NGX_CONF_ERROR;
-        }
-        ngx_http_xngin_group_resolver(cf, conf->response_group);
-
-        if (conf->enable && conf->response == XNAP_RESP_ON) {
-            conf->response_group->blocking = 1;
-        }
-    }
-
-    /* warn, don't fail: nested locations may complete the config.
-       Locations only, where xngin_response is written */
-    clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
-
-    if (resp_here && conf->response != XNAP_RESP_OFF && clcf->name.len) {
-        if (conf->steps == NULL && conf->response_group_name.len == 0) {
-            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
-                               "xngin: \"xngin_response\" has no effect "
-                               "in this location: no \"xngin_group\" or "
-                               "\"xngin_response_group\"");
-
-        } else if (conf->response == XNAP_RESP_ON && !conf->enable) {
-            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
-                               "xngin: \"xngin_response on\" has no "
-                               "effect in this location: it needs "
-                               "\"xngin_enable on\" (\"xngin_response "
-                               "async\" taps without it)");
-
-        } else if (conf->response == XNAP_RESP_ON && conf->steps == NULL) {
-            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
-                               "xngin: \"xngin_response on\" has no "
-                               "effect in this location: it needs "
-                               "\"xngin_group\" (\"xngin_response "
-                               "async\" taps without it)");
-        }
+        return NGX_CONF_ERROR;
     }
 
     /* ensure bodies up to body_max stay in a single in-memory buffer */
@@ -1701,79 +1932,58 @@ ngx_http_xngin_res_range(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 
-/* a config entry for a log message: at most its first 64 bytes, cut
-   before a NUL, with "..." when shortened (a long entry would fill the
-   message buffer before the text after it) */
-static void
-ngx_http_xngin_conf_excerpt(ngx_str_t *s, ngx_str_t *ex, char **more)
+/* "timeout=T" of a group line; 0: no time, or out of range */
+static ngx_msec_t
+ngx_http_xngin_param_timeout(ngx_str_t *value)
 {
-    u_char  *nul;
+    ngx_str_t   s;
+    ngx_msec_t  msec;
 
-    *ex = *s;
+    s.data = value->data + (sizeof("timeout=") - 1);
+    s.len = value->len - (sizeof("timeout=") - 1);
 
-    if (ex->len > 64) {
-        ex->len = 64;
+    msec = ngx_parse_time(&s, 0);
+    if (msec == (ngx_msec_t) NGX_ERROR || msec > XNAP_MAX_TIMEOUT) {
+        return 0;
     }
 
-    nul = ngx_strlchr(ex->data, ex->data + ex->len, '\0');
-    if (nul) {
-        ex->len = nul - ex->data;
-    }
-
-    *more = (ex->len < s->len) ? "..." : "";
+    return msec;
 }
 
 
-/* xngin_response_types: ngx_http_types_slot on each entry's media type
-   (resp.c test_type matches responses on it): parameters and trailing
-   SP/HTAB are cut off with a warning, so `"application/json;
-   profile=x"` lists application/json and `"*;x"` is `*`.  An entry
-   with no media type (`";x=y"`, `""`) or a NUL in it fails the config:
-   the slot's duplicate check compares NUL-terminated strings, so
-   `"a\0b"` would hide a later `a`.  Entries equal after the cut are
-   duplicates, which the slot skips with a warning */
-static char *
-ngx_http_xngin_res_types(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+/* "fail=open|close" of a group line; NGX_CONF_UNSET_UINT: neither */
+static ngx_uint_t
+ngx_http_xngin_param_fail(ngx_str_t *value)
 {
-    char        *more, *mtmore;
-    ngx_str_t   *value = cf->args->elts;
-    ngx_str_t    mt, ex, mtex;
-    ngx_uint_t   i;
+    u_char  *p = value->data + (sizeof("fail=") - 1);
 
-    for (i = 1; i < cf->args->nelts; i++) {
-        ngx_http_xngin_media_type(&value[i], &mt);
-        ngx_http_xngin_conf_excerpt(&value[i], &ex, &more);
-
-        if (mt.len == 0) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "xngin: \"xngin_response_types\" entry "
-                               "has no media type: \"%V%s\"", &ex, more);
-            return NGX_CONF_ERROR;
-        }
-
-        if (ngx_strlchr(mt.data, mt.data + mt.len, '\0') != NULL) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "xngin: \"xngin_response_types\" entry "
-                               "has a NUL byte in its media type: "
-                               "\"%V%s\"", &ex, more);
-            return NGX_CONF_ERROR;
-        }
-
-        if (mt.len != value[i].len) {
-            ngx_http_xngin_conf_excerpt(&mt, &mtex, &mtmore);
-            ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
-                               "xngin: \"xngin_response_types\" entry "
-                               "is read as \"%V%s\", parameters and "
-                               "trailing whitespace ignored: \"%V%s\"",
-                               &mtex, mtmore, &ex, more);
-
-            /* mt is a prefix of the entry: the slot lowercases it in
-               place and NUL-terminates it at the new length */
-            value[i].len = mt.len;
-        }
+    if (ngx_strcmp(p, "open") == 0) {
+        return XNAP_FAIL_OPEN;
     }
 
-    return ngx_http_types_slot(cf, cmd, conf);
+    if (ngx_strcmp(p, "close") == 0) {
+        return XNAP_FAIL_CLOSE;
+    }
+
+    return NGX_CONF_UNSET_UINT;
+}
+
+
+/* "mode=blocking|async" of a group line; NGX_CONF_UNSET_UINT: neither */
+static ngx_uint_t
+ngx_http_xngin_param_mode(ngx_str_t *value)
+{
+    u_char  *p = value->data + (sizeof("mode=") - 1);
+
+    if (ngx_strcmp(p, "blocking") == 0) {
+        return XNAP_MODE_BLOCKING;
+    }
+
+    if (ngx_strcmp(p, "async") == 0) {
+        return XNAP_MODE_ASYNC;
+    }
+
+    return NGX_CONF_UNSET_UINT;
 }
 
 
@@ -1786,7 +1996,6 @@ ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_str_t                 *value = cf->args->elts;
     ngx_http_xngin_step_t     *st;
     ngx_uint_t                 i;
-    ngx_msec_t                 msec;
 
     if (lcf->steps == NULL || lcf->steps == NGX_CONF_UNSET_PTR) {
         lcf->steps = ngx_array_create(cf->pool, 2,
@@ -1809,29 +2018,18 @@ ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     for (i = 2; i < cf->args->nelts; i++) {
         if (ngx_strncmp(value[i].data, "timeout=", 8) == 0) {
-            value[i].data += 8;
-            value[i].len -= 8;
-            msec = ngx_parse_time(&value[i], 0);
-            if (msec == (ngx_msec_t) NGX_ERROR || msec == 0
-                || msec > XNAP_MAX_TIMEOUT)
-            {
+            st->timeout = ngx_http_xngin_param_timeout(&value[i]);
+            if (st->timeout == 0) {
                 return "invalid step timeout";
             }
-            st->timeout = msec;
         } else if (ngx_strncmp(value[i].data, "fail=", 5) == 0) {
-            if (ngx_strcmp(value[i].data + 5, "open") == 0) {
-                st->fail = XNAP_FAIL_OPEN;
-            } else if (ngx_strcmp(value[i].data + 5, "close") == 0) {
-                st->fail = XNAP_FAIL_CLOSE;
-            } else {
+            st->fail = ngx_http_xngin_param_fail(&value[i]);
+            if (st->fail == NGX_CONF_UNSET_UINT) {
                 return "expected fail=open|close";
             }
         } else if (ngx_strncmp(value[i].data, "mode=", 5) == 0) {
-            if (ngx_strcmp(value[i].data + 5, "blocking") == 0) {
-                st->mode = XNAP_MODE_BLOCKING;
-            } else if (ngx_strcmp(value[i].data + 5, "async") == 0) {
-                st->mode = XNAP_MODE_ASYNC;
-            } else {
+            st->mode = ngx_http_xngin_param_mode(&value[i]);
+            if (st->mode == NGX_CONF_UNSET_UINT) {
                 return "expected mode=blocking|async";
             }
         } else {
@@ -1840,6 +2038,177 @@ ngx_http_xngin_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     return NGX_CONF_OK;
+}
+
+
+/* `xngin_response off` and a line with its own mode= on one level
+   contradict each other.  Checked as each directive is read, whichever
+   comes first: the http level is only ever a merge parent */
+static char *
+ngx_http_xngin_resp_off_check(ngx_conf_t *cf, ngx_http_xngin_loc_conf_t *lcf)
+{
+    ngx_uint_t                   i;
+    ngx_http_xngin_resp_conf_t  *rc;
+
+    if (lcf->response != XNAP_RESP_OFF || lcf->resp_conf == NULL) {
+        return NGX_CONF_OK;
+    }
+
+    rc = lcf->resp_conf->elts;
+
+    for (i = 0; i < lcf->resp_conf->nelts; i++) {
+        if (rc[i].mode != NGX_CONF_UNSET_UINT) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "xngin: \"xngin_response off\" and "
+                               "\"mode=\" of \"xngin_response_group %V\" "
+                               "on the same level", &rc[i].group_name);
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    return NGX_CONF_OK;
+}
+
+
+static char *
+ngx_http_xngin_response_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    char  *rv;
+
+    rv = ngx_conf_set_enum_slot(cf, cmd, conf);
+    if (rv != NGX_CONF_OK) {
+        return rv;
+    }
+
+    return ngx_http_xngin_resp_off_check(cf, conf);
+}
+
+
+/* xngin_response_group name [mode=blocking|async] [timeout=T]
+   [fail=open|close] [if=condition] [break] — repeatable: a response
+   goes to the first line whose condition holds.  An empty name alone
+   on its level drops the inherited lines */
+static char *
+ngx_http_xngin_resp_group_set(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_xngin_loc_conf_t         *lcf = conf;
+    ngx_str_t                         *value = cf->args->elts;
+    ngx_http_xngin_resp_conf_t        *rc;
+    ngx_http_compile_complex_value_t   ccv;
+    ngx_str_t                          s;
+    ngx_uint_t                         i;
+
+    if (lcf->resp_conf != NULL
+        && (value[1].len == 0 || lcf->resp_conf->nelts == 0))
+    {
+        return "is duplicate: an empty name must be alone on its level";
+    }
+
+    if (value[1].len == 0 && cf->args->nelts > 2) {
+        return "takes no parameters with an empty name";
+    }
+
+    if (lcf->resp_conf == NULL) {
+        lcf->resp_conf = ngx_array_create(cf->pool, 2,
+                                          sizeof(ngx_http_xngin_resp_conf_t));
+        if (lcf->resp_conf == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    if (value[1].len == 0) {
+        return NGX_CONF_OK;
+    }
+
+    rc = ngx_array_push(lcf->resp_conf);
+    if (rc == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    ngx_memzero(rc, sizeof(ngx_http_xngin_resp_conf_t));
+    rc->group_name = value[1];
+    rc->timeout = NGX_CONF_UNSET_MSEC;
+    rc->fail = NGX_CONF_UNSET_UINT;
+    rc->mode = NGX_CONF_UNSET_UINT;
+
+    for (i = 2; i < cf->args->nelts; i++) {
+        if (ngx_strncmp(value[i].data, "timeout=", 8) == 0) {
+            if (rc->timeout != NGX_CONF_UNSET_MSEC) {
+                goto duplicate;
+            }
+            rc->timeout = ngx_http_xngin_param_timeout(&value[i]);
+            if (rc->timeout == 0) {
+                return "has an invalid \"timeout=\"";
+            }
+
+        } else if (ngx_strncmp(value[i].data, "fail=", 5) == 0) {
+            if (rc->fail != NGX_CONF_UNSET_UINT) {
+                goto duplicate;
+            }
+            rc->fail = ngx_http_xngin_param_fail(&value[i]);
+            if (rc->fail == NGX_CONF_UNSET_UINT) {
+                return "expected fail=open|close";
+            }
+
+        } else if (ngx_strncmp(value[i].data, "mode=", 5) == 0) {
+            if (rc->mode != NGX_CONF_UNSET_UINT) {
+                goto duplicate;
+            }
+            rc->mode = ngx_http_xngin_param_mode(&value[i]);
+            if (rc->mode == NGX_CONF_UNSET_UINT) {
+                return "expected mode=blocking|async";
+            }
+
+        } else if (ngx_strncmp(value[i].data, "if=", 3) == 0) {
+            if (rc->cond != NULL) {
+                goto duplicate;
+            }
+            s.data = value[i].data + 3;
+            s.len = value[i].len - 3;
+            if (s.len == 0) {
+                return "has an empty \"if=\"";
+            }
+
+            rc->cond = ngx_palloc(cf->pool, sizeof(ngx_http_complex_value_t));
+            if (rc->cond == NULL) {
+                return NGX_CONF_ERROR;
+            }
+
+            ngx_memzero(&ccv, sizeof(ngx_http_compile_complex_value_t));
+            ccv.cf = cf;
+            ccv.value = &s;
+            ccv.complex_value = rc->cond;
+
+            if (ngx_http_compile_complex_value(&ccv) != NGX_OK) {
+                return NGX_CONF_ERROR;
+            }
+
+        } else if (ngx_strcmp(value[i].data, "break") == 0) {
+            if (rc->brk) {
+                goto duplicate;
+            }
+            rc->brk = 1;
+
+        } else {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "xngin: invalid parameter \"%V\" of "
+                               "\"xngin_response_group\"", &value[i]);
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    if (rc->mode == XNAP_MODE_ASYNC && rc->fail != NGX_CONF_UNSET_UINT) {
+        return "takes no \"fail=\" with \"mode=async\"";
+    }
+
+    return ngx_http_xngin_resp_off_check(cf, lcf);
+
+duplicate:
+
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "xngin: duplicate parameter \"%V\" of "
+                       "\"xngin_response_group\"", &value[i]);
+    return NGX_CONF_ERROR;
 }
 
 
@@ -2252,7 +2621,7 @@ ngx_http_xngin_init(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
-    /* a tap restores the variables it evaluated (tap_start), except
+    /* a tap and an if= restore the variables they evaluated, except
        $request_id: generated once, it must stay the id the NOTIFY
        carries */
     {
@@ -2543,7 +2912,9 @@ static ngx_str_t  ngx_http_xngin_fault_sites[] = {
     [XNGIN_FAULT_HEAD_TRIM] = ngx_string("head_trim"),
     [XNGIN_FAULT_HDR_EDIT] = ngx_string("hdr_edit"),
     [XNGIN_FAULT_MATERIALIZE] = ngx_string("materialize"),
-    [XNGIN_FAULT_H2FP_BLOCK] = ngx_string("h2fp_block")
+    [XNGIN_FAULT_H2FP_BLOCK] = ngx_string("h2fp_block"),
+    [XNGIN_FAULT_RESP_COND] = ngx_string("resp_cond"),
+    [XNGIN_FAULT_RESP_STATE] = ngx_string("resp_state")
 };
 
 
@@ -3064,7 +3435,7 @@ ngx_http_xngin_range_strip(ngx_http_request_t *r,
     ngx_table_elt_t  *keep;
 
     if (lcf->res_range != XNAP_RESRANGE_STRIP
-        || lcf->response != XNAP_RESP_ON || lcf->group == NULL
+        || !lcf->resp_may_hold || lcf->group == NULL
         || r->headers_in.range == NULL || r != r->main
         || r->headers_in.range->lowcase_key == ngx_http_xngin_range_stripped)
     {
@@ -3202,7 +3573,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
         && (r != r->main
             || (r->internal && !ngx_http_xngin_main_marked(r))))
     {
-        if (lcf->response != XNAP_RESP_ON) {
+        if (!lcf->resp_may_hold) {
             return NGX_DECLINED;
         }
 
@@ -3275,7 +3646,7 @@ ngx_http_xngin_handler(ngx_http_request_t *r)
             if (ctx == NULL) {
                 return NGX_HTTP_INTERNAL_SERVER_ERROR;
             }
-            unheld = (lcf->response != XNAP_RESP_ON);
+            unheld = !lcf->resp_may_hold;
         }
         ctx->own_resp = 1;
         /* ops an earlier hop's verdict persisted are not for it; in
@@ -3734,7 +4105,7 @@ ngx_http_xngin_body_post(ngx_http_request_t *r)
            the request body has been fully consumed */
         ctx->state = XNAP_ST_DONE;
         ctx->status = (ctx->async
-                       || ngx_http_xngin_fail_policy(lcf, ctx, "down")
+                       || ngx_http_xngin_fail_policy(ctx, "down")
                           == XNAP_FAIL_OPEN)
                       ? NGX_DECLINED : NGX_HTTP_SERVICE_UNAVAILABLE;
         ngx_str_set(&ctx->error, "down");
@@ -4380,6 +4751,51 @@ ngx_http_xngin_var_tap(ngx_http_request_t *r,
 
     v->data = s->data;
     v->len = s->len;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+/* $xngin_response_media_type: the media type of the response's
+   Content-Type, lowercase.  It is the response as it is now: not found
+   before there is one, and not cached, or a rewrite rule that reads it
+   would pin that */
+static ngx_int_t
+ngx_http_xngin_var_res_media_type(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    size_t     i;
+    ngx_str_t  mt;
+
+    if (r->headers_out.content_type.len == 0) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    ngx_http_xngin_media_type(&r->headers_out.content_type, &mt);
+
+    for (i = 0; i < mt.len; i++) {
+        if (mt.data[i] != ngx_tolower(mt.data[i])) {
+            break;
+        }
+    }
+
+    if (i < mt.len) {
+        /* the header's own bytes go to the client as they are */
+        v->data = ngx_pnalloc(r->pool, mt.len);
+        if (v->data == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_strlow(v->data, mt.data, mt.len);
+
+    } else {
+        v->data = mt.data;
+    }
+
+    v->len = mt.len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;
