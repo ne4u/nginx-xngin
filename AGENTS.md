@@ -158,11 +158,19 @@ python3 -m pytest test/cases -q
   response's Range removal counts too), `materialize` (the copy of a
   zero-copy BODY pkt still queued when its request ends), `h2fp_block`
   (a non-empty fragment of a first h2 header block split into
-  CONTINUATIONs). Each fire logs WARN `xngin: fault <site> injected at
-  hit <n>`: assert it (`stacklib.assert_injected`), or a fault that
-  never fired passes; an invalid entry (an empty one too: `,,` or a
-  trailing comma) and any past the 8th in the list, valid or not, is
-  an ALERT and ignored. Tests
+  CONTINUATIONs), `resp_cond` (the `if=` conditions of the
+  `xngin_response_group` lines: the copy of the variables made before
+  the first one of a response, then each evaluation), `resp_state` (the
+  module's state of a response: the request ctx when the header filter
+  of a location that may hold makes it, then, where a second async group
+  matches, the list of the lines after the first, then the ctx of each
+  response stream), `tap_hook` (the hook at the upstream input: one hit
+  per response whose taps would use it; the body filter feeds them all
+  then). Each fire logs WARN `xngin: fault <site> injected at hit
+  <n>`: assert it (`stacklib.assert_injected`), or a fault that never
+  fired passes; an invalid entry (an empty one too: `,,` or a trailing
+  comma) and any past the 8th in the list, valid or not, is an ALERT and
+  ignored. Tests
   (`test/cases/test_fault_*.py` and single cases elsewhere, such as the
   failed copies in `test_teardown_borrowed.py`: `grep -rl HAVE_FAULT
   test/cases`) gate on `stacklib.HAVE_FAULT` and pass
@@ -220,7 +228,9 @@ python3 -m pytest test/cases -q
   directive. Stock nginx can't even accept client connections after a
   single-process reload ("worker_connections are not enough" — the event
   module's init_process never re-runs), so post-reload probes must check
-  liveness, not served requests.
+  liveness, not served requests. A test that needs its agent conns after
+  such a reload logs at notice: at debug, nginx core writes to the closed
+  old log, which overwrites errno, and closes them.
   A single-process reload that swaps `load_module` to a DIFFERENT file
   loads a second image — but what that means splits on the loader.
   Mach-O (macOS) binds symbols per-image: the new image's statics are
@@ -971,16 +981,51 @@ python3 -m pytest test/cases -q
   addition, gzip, ssi, sub and xslt read the cache later in the filter
   chain (autoindex, range, stub_status, image_filter, xslt reset it), so
   code here must never write the cache with a different length. xngin
-  matches `xngin_response_types` and the hold's SSE/gRPC skip on the
-  media type (`ngx_http_xngin_media_type` / `ngx_http_xngin_test_type`,
-  resp.c), lowercased into a stack copy: `ngx_http_merge_types` builds
-  the list hash with 64-byte buckets, so no entry is longer than 46
-  bytes on 64-bit (54 on 32-bit). Configured entries are cut to their
-  media type the same way before `ngx_http_types_slot`, which
-  lowercases and NUL-terminates the arg in place and only warns on a
-  duplicate (two entries equal after the cut load fine). Its duplicate
-  check is `ngx_strcmp`, so an entry with a NUL in its media type is
-  refused: `"a\0b"` would hide a later `a` the hash still tells apart.
+  itself uses neither: `$xngin_response_media_type` and the hold's
+  SSE/gRPC skip cut the media type out of the value
+  (`ngx_http_xngin_media_type`, resp.c). The variable lowercases into a
+  copy: the header's own bytes go to the client as they are.
+- `xngin_response_group` lines exist twice. `lcf->resp_conf` has them
+  raw: an inheriting level shares its parent's array and resolves it
+  again with its own defaults, so nothing may write to a raw line after
+  the parser. `lcf->resp_lines` has the lines in effect, with group,
+  mode, timeout and fail policy filled in. A response stream reads those
+  through `rctx->line`, never `lcf->timeout`, `lcf->fail` or
+  `lcf->response`: an async line can sit under `xngin_response on`, and
+  after a hop `r->loc_conf` is another location's. Merge traps:
+  `resp_conf` NULL inherits, an empty array is `xngin_response_group
+  "";`; `off` over inherited lines only sets `resp_cancelled`, as a
+  deeper `on` must find them again; a line without `mode=` under `off`
+  still has its group looked up, which may be the only resolver call
+  that group gets; `http` is only ever a merge parent, so a check that
+  has to see it belongs in the directive handler. `resp_may_hold` counts
+  blocking lines that lack `xngin_enable` or `xngin_group` too: the
+  header filter plants a ctx there, or header ops an earlier hop
+  persisted are lost.
+- That a blocking line and a line of another group never take one
+  response together is refused at load (`check_resp_lines`) and not
+  tested at run time: `resp_select` relies on it. The two and
+  `resp_line_dead` (the `never matches`/`never holds` warnings) state one
+  set of rules: change them together.
+- `ctx->resp_ctx` is the response ctx of a hold, never of a tap. Taps are
+  on `ctx->taps`, one per group in line order, each with its own line,
+  conn, `streams[]` entry, timer and `tap_pkt`. A tap leaves the list at
+  every end (`tap_finish`), so an empty list does not mean that the
+  response had none: that is `tap_opened`, and the outcomes for
+  `$xngin_tap` are outside the taps (`tap_first`, `tap_more`; a tap
+  writes through `tap_out`). A tap that left keeps its `tap_next`: a loop
+  reads the next one first and skips a tap that is not SENT or has no
+  conn (a worker exit detaches it). A group's conns serve no other group,
+  so two taps of one response never share a conn: closing one ends no
+  other tap of the list. `resp_abort`, where an ABORT that cannot be sent
+  does close the conn at once, pops from the head and does not depend on
+  it.
+- A condition is evaluated ahead of other readers of the same variables:
+  nginx caches what it evaluates and a regex `map` overwrites `$1`. Save
+  the variables once per response and restore them after every
+  evaluation (`ngx_http_xngin_cond_eval`), also between two lines. A
+  test `map` over the response needs `volatile`, or one early read pins
+  the value it had before the response.
 - "Was a variable referenced in config?" → `cmcf->variables` (indexed
   vars — every `ngx_http_get_variable_index` caller lands there, incl.
   `ngx_http_compile_complex_value` inside `xngin_var`), NOT
@@ -1074,6 +1119,20 @@ python3 -m pytest test/cases -q
   without setting `upstream_error`). On
   a client abort the event pipe of a cacheable or `*_store` fetch keeps
   reading, and upstream finalize skips `send_special(LAST)`.
+- One hook at the upstream input feeds all taps of a response
+  (`h->taps`). The original filter runs once per call, and each tap gets
+  the call's totals (`tin`) by value, as `tap_copy` counts them down. A
+  tap may end in its turn, so the walk reads the next element first: a
+  debug build clears the links of a removed `ngx_queue` element. Only
+  the tap whose turn it is can leave, as the walk queues and posts and
+  never writes to a conn; `h->next`, which `tap_unhook` moves on, is a
+  guard for a path that would end another one. The last tap to leave
+  puts the original init and filter back. No tap joins once the init
+  wrapper ran: it would start in mid-body, and without a declared length
+  end with a false `LAST`. No memory for the hook (`tap_no_hook`): the
+  body filter feeds every tap of that response. That an error of the
+  original filter ends all taps at once shows only with FastCGI: on a
+  proxied body the request cleanup sends the ABORTs anyway.
 - Go SDK panic containment: `streamTask` answers a stream whose
   callback panicked or called `runtime.Goexit` with
   `Deny(500, "agent error")` — never ABORT (the engine retries, then
@@ -1145,8 +1204,9 @@ python3 -m pytest test/cases -q
   own_resp + terminal like resume's.  Never key it on `repl_wait`
   (repl_drop clears that before failing) or on the request ctx's
   `res_body_set` (a request verdict's `res-body` sets it).
-  `ngx_http_xngin_fail_policy()` turns xngin_fail (the step's on the
-  request stream) into close while committed; ngx_http_xngin_fail,
+  `ngx_http_xngin_fail_policy()` turns the fail policy (the step's on
+  the request stream, the line's on a response stream) into close while
+  committed; ngx_http_xngin_fail,
   body_post's `stream_failed` branch (mid-upload conn loss never
   reaches ngx_http_xngin_fail) and resp_fail all go through it. A
   request chain stops at that 503. A streamed response replacement is

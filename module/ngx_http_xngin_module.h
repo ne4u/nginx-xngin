@@ -121,6 +121,29 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
  *                      HTTP/2 header block split into CONTINUATION
  *                      frames, a hit each; the connection has no
  *                      h2-fp and fp-skipped lists it
+ *   resp_cond          the conditions of the xngin_response_group lines:
+ *                      one hit for the copy of the variables made before
+ *                      the first condition of a response, then one per
+ *                      condition evaluated.  Without the copy no
+ *                      condition is evaluated, all of them fail
+ *   resp_state         no memory for the module's state of a response: a
+ *                      hit for the request's ctx where the header
+ *                      filter of a location that may hold makes one (no
+ *                      request step ran, such as before a `return`),
+ *                      then one for the ctx of the response's stream (a
+ *                      hold, a tap, the fail policy's answer).  A
+ *                      response that would be held, or answered by the
+ *                      fail policy, passes under the line's fail=open;
+ *                      close ends the request.  A response that would
+ *                      be tapped passes without a tap.  One that goes to
+ *                      several taps has a hit for the list of the lines
+ *                      after the first (a failure leaves the first tap
+ *                      only), then one for each tap's stream (a failure
+ *                      leaves out that tap)
+ *   tap_hook           no memory for the hook at the upstream input that
+ *                      feeds a response's taps, a hit per response that
+ *                      would have one: the body filter feeds all its
+ *                      taps instead
  */
 #if (XNGIN_FAULT)
 
@@ -133,6 +156,9 @@ typedef ngx_http_core_loc_conf_t  ngx_http_xngin_loc_t;
 #define XNGIN_FAULT_HDR_EDIT           5
 #define XNGIN_FAULT_MATERIALIZE        6
 #define XNGIN_FAULT_H2FP_BLOCK         7
+#define XNGIN_FAULT_RESP_COND          8
+#define XNGIN_FAULT_RESP_STATE         9
+#define XNGIN_FAULT_TAP_HOOK           10
 
 #define XNGIN_FAULT_HIT(site, frame)                                         \
     ngx_http_xngin_fault_hit(XNGIN_FAULT_ ## site, frame)
@@ -252,9 +278,11 @@ ngx_uint_t ngx_http_xngin_fault_hit(ngx_uint_t site, ngx_uint_t frame);
 #define XNAP_PKT_NCLASS         6   /* freelist size classes */
 #define XNAP_RBUF_SIZE          65536
 #define XNAP_MAX_WEIGHT         256  /* server weight= upper bound */
-#define XNAP_MAX_TIMEOUT        600000 /* xngin_timeout and step timeout=
-                                          bound, ms: a step timeout also
-                                          covers a streamed upload */
+#define XNAP_MAX_TIMEOUT        600000 /* bound of xngin_timeout and of
+                                          timeout= (xngin_group,
+                                          xngin_response_group), ms: a
+                                          step timeout also covers a
+                                          streamed upload */
 #define XNAP_MAX_PONG_MISSES    2
 #define XNAP_RECONNECT_DELAY    1000
 
@@ -570,6 +598,7 @@ typedef struct ngx_http_xngin_conn_s  ngx_http_xngin_conn_t;
 typedef struct ngx_http_xngin_agent_s ngx_http_xngin_agent_t;
 typedef struct ngx_http_xngin_group_s ngx_http_xngin_group_t;
 typedef struct ngx_http_xngin_tap_hook_s ngx_http_xngin_tap_hook_t;
+typedef struct ngx_http_xngin_resp_line_s ngx_http_xngin_resp_line_t;
 
 typedef struct ngx_xnap_pkt_s {
     struct ngx_xnap_pkt_s *next;
@@ -708,7 +737,8 @@ typedef union {
 } ngx_http_xngin_stat_t;
 
 /* why a response tap ended LAST|TRUNCATED; keep the order:
-   NGX_HTTP_XNGIN_TAP_DONE + reason names the outcome */
+   NGX_HTTP_XNGIN_TAP_DONE + reason is the outcome, and a new reason
+   needs its word in names[] of ngx_http_xngin_tap_name() */
 typedef enum {
     NGX_HTTP_XNGIN_TRUNC_NONE = 0,      /* not truncated */
     NGX_HTTP_XNGIN_TRUNC_CAP,
@@ -717,7 +747,7 @@ typedef enum {
     NGX_HTTP_XNGIN_TRUNC_TIMEOUT
 } ngx_http_xngin_trunc_e;
 
-/* how the request's response tap went, for $xngin_tap */
+/* how a response tap went, for $xngin_tap */
 typedef enum {
     NGX_HTTP_XNGIN_TAP_NONE = 0,        /* no tap */
     NGX_HTTP_XNGIN_TAP_DROPPED,         /* never opened (tap_dropped) */
@@ -726,6 +756,13 @@ typedef enum {
     NGX_HTTP_XNGIN_TAP_DONE             /* LAST; + ngx_http_xngin_trunc_e:
                                            LAST|TRUNCATED by reason */
 } ngx_http_xngin_tap_e;
+
+/* a line of the location that took the response, and how its tap went */
+typedef struct {
+    ngx_http_xngin_resp_line_t  *line;
+    ngx_uint_t                   outcome;   /* ngx_http_xngin_tap_e, or
+                                               TAP_DONE + the reason */
+} ngx_http_xngin_tap_out_t;
 
 /* per group, shared by every worker; survives a reload while the
    group keeps its name.  A plain struct of ngx_atomic_t (field .n at
@@ -765,8 +802,9 @@ typedef struct {
     ngx_http_xngin_stat_t    tap_trunc_queue; /* a frame dropped at the
                                                  tap share of the send
                                                  queue */
-    ngx_http_xngin_stat_t    tap_trunc_timeout; /* xngin_tap_timeout ran
-                                                 out */
+    ngx_http_xngin_stat_t    tap_trunc_timeout; /* xngin_tap_timeout, or
+                                                 the line's timeout=,
+                                                 ran out */
     ngx_http_xngin_stat_t    tap_dropped; /* ... shed, never opened: no
                                              conn with caps and room, or
                                              NOTIFY encode failure */
@@ -1083,27 +1121,52 @@ struct ngx_http_xngin_ctx_s {
     unsigned                  tap:1;         /* resp ctx is an async tap */
     unsigned                  tap_only:1;    /* planted for a tap: no
                                                 request step decided */
+    unsigned                  tap_opened:1;  /* req ctx: a tap was
+                                                opened.  Never cleared, as
+                                                `taps` is empty again once
+                                                the taps ended: a second
+                                                header pass on this ctx
+                                                (a third-party module that
+                                                sends the header twice)
+                                                starts none */
     unsigned                  tap_pending:1; /* NOTIFY in tap_pkt, not
                                                 queued yet (tap_open) */
     unsigned                  tap_input:1;   /* the body can be tapped at
                                                 the upstream input: a
                                                 live buffered upstream
-                                                (tap_start) */
+                                                (tap_input_ok, asked once
+                                                per response) */
     /* the copy runs at the upstream input (the pipe filter); the body
        filter only watches for the end */
     unsigned                  tap_src_pipe:1;
     /* NOTIFY FULL_BODY: a Range window nginx cut from the upstream
        body, tapped from byte 0 */
     unsigned                  tap_full_body:1;
-    unsigned                  tap_outcome:4; /* ngx_http_xngin_tap_e
-                                                (req ctx, set via the
-                                                resp ctx's parent) */
+    unsigned                  tap_no_hook:1; /* req ctx: no memory for
+                                                the upstream-input hook of
+                                                this response: no tap of
+                                                it tries again */
+    unsigned                  tap_named:1;   /* req ctx: $xngin_tap names
+                                                the groups: the location
+                                                the taps were started in
+                                                has several async ones */
+    /* req ctx: the outcomes of the taps started last, in line order, for
+       $xngin_tap.  Not in the taps themselves: one that ended is off
+       `taps`, one that did not start was never on it */
+    ngx_http_xngin_tap_out_t  tap_first;
+    ngx_http_xngin_tap_out_t *tap_more;      /* those after the first */
+    ngx_uint_t                tap_more_n;
+    ngx_http_xngin_tap_out_t *tap_out;       /* resp ctx of a tap: its
+                                                entry among them, never
+                                                NULL */
     size_t                    tap_len;       /* bytes copied to the agent */
     size_t                    tap_max;       /* xngin_res_body_max at
                                                 tap_start */
     ngx_http_xngin_tap_hook_t *tap_hook;     /* the upstream-input hook
                                                 feeding this tap, until
                                                 the tap ends */
+    ngx_queue_t               tap_q;         /* on tap_hook->taps, while
+                                                tap_hook is set */
     ngx_xnap_pkt_t           *tap_pkt;       /* not queued: the pending
                                                 NOTIFY until tap_open,
                                                 then the BODY frame being
@@ -1116,7 +1179,24 @@ struct ngx_http_xngin_ctx_s {
                                                 declared rest of the
                                                 frame (conn_pkt_stage) */
     ngx_http_xngin_ctx_t     *parent;        /* req ctx, when is_resp */
-    ngx_http_xngin_ctx_t     *resp_ctx;      /* resp ctx, when !is_resp */
+    ngx_http_xngin_resp_line_t *line;        /* the line this stream was
+                                                started for, when is_resp:
+                                                its group, timeout and fail
+                                                policy (configuration
+                                                memory, never NULL) */
+    ngx_http_xngin_ctx_t     *resp_ctx;      /* the resp ctx of a hold,
+                                                when !is_resp; never a
+                                                tap's */
+    ngx_http_xngin_ctx_t     *taps;          /* the resp ctxs of the taps
+                                                pending or open, one per
+                                                group and in line order,
+                                                when !is_resp: a tap
+                                                leaves the list as it ends
+                                                (tap_finish) */
+    ngx_http_xngin_ctx_t     *tap_next;      /* a tap's link in `taps`;
+                                                kept when the tap leaves
+                                                the list, for a loop that
+                                                is at it */
     ngx_chain_t              *resp_held;
     ngx_chain_t             **resp_held_tail;
     size_t                    resp_held_len;
@@ -1217,6 +1297,30 @@ typedef struct {
     ngx_uint_t                mode;      /* NGX_CONF_UNSET_UINT: inherit */
 } ngx_http_xngin_step_t;
 
+/* one `xngin_response_group name [params]` line as written.  A level
+   without lines of its own inherits the whole array and resolves it
+   again: never write to a line after the parser */
+typedef struct {
+    ngx_str_t                 group_name;
+    ngx_uint_t                mode;      /* XNAP_MODE_*; NGX_CONF_UNSET_UINT:
+                                            from xngin_response */
+    ngx_msec_t                timeout;   /* NGX_CONF_UNSET_MSEC: inherit */
+    ngx_uint_t                fail;      /* NGX_CONF_UNSET_UINT: inherit */
+    ngx_http_complex_value_t *cond;      /* if=; NULL: every response */
+    ngx_uint_t                brk;       /* break */
+} ngx_http_xngin_resp_conf_t;
+
+/* a line in effect in a location, everything resolved at merge */
+struct ngx_http_xngin_resp_line_s {
+    ngx_http_xngin_group_t   *group;
+    ngx_uint_t                mode;      /* XNAP_MODE_*: blocking = hold,
+                                            async = tap */
+    ngx_msec_t                timeout;   /* the hold's or the tap's */
+    ngx_uint_t                fail;      /* XNAP_FAIL_*; hold only */
+    ngx_http_complex_value_t *cond;
+    ngx_uint_t                brk;
+};
+
 typedef struct {
     ngx_flag_t                enable;
     ngx_str_t                 group_name;
@@ -1225,8 +1329,26 @@ typedef struct {
     ngx_array_t              *groups;      /* ngx_http_xngin_group_t* —
                                               every group the steps can
                                               reach; scopes CONTROL bans */
-    ngx_str_t                 response_group_name;
-    ngx_http_xngin_group_t   *response_group;
+    ngx_array_t              *resp_conf;   /* ngx_http_xngin_resp_conf_t:
+                                              the lines as written here or
+                                              inherited; empty after
+                                              `xngin_response_group "";` */
+    ngx_array_t              *resp_lines;  /* ngx_http_xngin_resp_line_t:
+                                              the lines in effect; NULL:
+                                              none */
+    ngx_uint_t                tap_groups;  /* how many groups the async
+                                              lines in effect name: the
+                                              most taps of one response */
+    ngx_http_xngin_resp_line_t *range_line; /* the first blocking line in
+                                              effect (a copy), fail close
+                                              if any such line has it;
+                                              NULL: none */
+    ngx_uint_t                resp_cancelled; /* `xngin_response off` over
+                                              inherited lines */
+    ngx_uint_t                resp_may_hold; /* a blocking line, also one
+                                              not in effect for want of
+                                              xngin_enable or
+                                              xngin_group */
     ngx_uint_t                mode;
     ngx_msec_t                timeout;
     ngx_uint_t                fail;
@@ -1239,8 +1361,6 @@ typedef struct {
     ngx_flag_t                upload_drain;
     ngx_uint_t                response;      /* XNAP_RESP_* */
     ngx_msec_t                tap_timeout;   /* xngin_tap_timeout */
-    ngx_array_t              *res_types_keys;
-    ngx_hash_t                res_types;     /* empty: every type */
     size_t                    res_body_max;
     ngx_uint_t                res_oversize;  /* XNAP_RESOVER_* */
     ngx_uint_t                res_range;     /* XNAP_RESRANGE_* */
@@ -1609,8 +1729,8 @@ void        ngx_http_xngin_repl_drop(ngx_http_xngin_conn_t *c,
 void        ngx_http_xngin_req_repl_done(ngx_http_xngin_ctx_t *ctx);
 void        ngx_http_xngin_req_deny_done(ngx_http_xngin_ctx_t *ctx);
 ngx_uint_t  ngx_http_xngin_committed(ngx_http_xngin_ctx_t *ctx);
-ngx_uint_t  ngx_http_xngin_fail_policy(ngx_http_xngin_loc_conf_t *lcf,
-                ngx_http_xngin_ctx_t *ctx, const char *err);
+ngx_uint_t  ngx_http_xngin_fail_policy(ngx_http_xngin_ctx_t *ctx,
+                const char *err);
 ngx_uint_t  ngx_http_xngin_repl_verdict(ngx_http_xngin_conn_t *c,
                 ngx_http_xngin_ctx_t *ctx, uint64_t sid);
 void        ngx_http_xngin_resp_repl_done(ngx_http_xngin_ctx_t *ctx);

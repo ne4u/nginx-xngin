@@ -2220,7 +2220,7 @@ ngx_http_xngin_ctx_abort(ngx_http_xngin_ctx_t *ctx)
         ngx_del_timer(ctx->atimer);
     }
 
-    if (ctx->resp_ctx) {
+    if (ctx->resp_ctx || ctx->taps) {
         ngx_http_xngin_resp_abort(ctx);
     }
 
@@ -2698,7 +2698,7 @@ ngx_http_xngin_fail_step(ngx_http_xngin_ctx_t *ctx, const char *err,
         status = NGX_HTTP_REQUEST_HEADER_TOO_LARGE;
 
     } else {
-        mode = ngx_http_xngin_fail_policy(lcf, ctx, err);
+        mode = ngx_http_xngin_fail_policy(ctx, err);
         status = NGX_HTTP_SERVICE_UNAVAILABLE;
     }
 

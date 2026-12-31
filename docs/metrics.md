@@ -129,9 +129,12 @@ Prometheus labels: `group`, plus the one shown.
 | `tap_trunc_cap` | `xngin_tap_truncated_total{reason="cap"}` | `groups/<group>/taps_truncated/cap` | taps ended `LAST\|TRUNCATED` at `xngin_res_body_max`: expected |
 | `tap_trunc_file` | `xngin_tap_truncated_total{reason="file"}` | `groups/<group>/taps_truncated/file` | ... at file-backed bytes (`sendfile`): a config matter; also a copy at the upstream input that ended with fewer bytes than the upstream declared while nginx saw no upstream error, or a `FULL_BODY` tap whose upstream input could not be hooked (no memory, or nginx ended the upstream before its input filter init) |
 | `tap_trunc_queue` | `xngin_tap_truncated_total{reason="queue"}` | `groups/<group>/taps_truncated/queue` | ... where the next frame would pass the tap share of the send queue: body bytes the agent should have had are lost; the agent reads too slowly for the traffic on its conn, or `send_queue` is too small for the window (a large `xngin_res_body_max`, an agent announcing few streams) |
-| `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | `groups/<group>/taps_truncated/timeout` | ... still open at `xngin_tap_timeout` |
+| `tap_trunc_timeout` | `xngin_tap_truncated_total{reason="timeout"}` | `groups/<group>/taps_truncated/timeout` | ... still open at `xngin_tap_timeout`, or at the `timeout=` of its `xngin_response_group` line |
 | `tap_trunc` | — | — | the sum of the four |
 | `control_dropped` | `xngin_control_dropped_total` | `groups/<group>/control_dropped` | agent CONTROL ops dropped: over `control_rate`, a frame with an entry that does not decode, a ban of a kind that is `off`, a ban with no `ip`/`ja4`, an `ip` that is not an address, a `ja4` over 256 bytes, a `ttl` that is not UINT32/UINT64, a ban a shared ban store had no room for, or a `peer-down`/`peer-up` for an upstream not in `upstream_control`, an unknown server or one down in the configuration, or with the mark store full |
+
+A response copied to several groups counts in each of them, with the
+outcome of that group's copy.
 
 A truncated tap counts one reason: the one that ended it, except that a
 final frame dropped for send-queue room counts as `queue` whatever cut
@@ -139,11 +142,12 @@ the copy (the agent lost bytes it would have had). A tap whose `LAST`
 could not be queued ends with `ABORT` and counts no reason. A tap that
 ends without `LAST` (the request ended first, the agent sent ABORT or a
 verdict, or its conn was lost) stays in `tap_sent` and has no counter
-of its own; `$xngin_tap` shows it per request, as `aborted`, or as
-`done` when a verdict ended it. A tap of a response whose length is
-known to be zero is complete with its NOTIFY alone: no BODY frame, only
-`tap_sent` counts it, and `$xngin_tap` shows `done`. An empty body of
-unknown length (chunked) still ends with an empty `LAST`.
+of its own; `$xngin_tap` shows it per request (and per group, where the
+location names several), as `aborted`, or as `done` when a verdict ended
+it. A tap of a response whose length is known to be zero is complete
+with its NOTIFY alone: no BODY frame, only `tap_sent` counts it, and
+`$xngin_tap` shows `done`. An empty body of unknown length (chunked)
+still ends with an empty `LAST`.
 
 ### Agent gauges
 
@@ -233,7 +237,7 @@ nothing, and with both so there is no series. The per-worker `conns`
 list and `worker` are JSON only.
 
 ```text
-# HELP xngin_tap_truncated_total Response taps that ended truncated, by reason: cap (xngin_res_body_max), file (a file-backed buffer, or no upstream bytes for the tap), queue (no room in the send queue), timeout (xngin_tap_timeout).
+# HELP xngin_tap_truncated_total Response taps that ended truncated, by reason: cap (xngin_res_body_max), file (a file-backed buffer, or no upstream bytes for the tap), queue (no room in the send queue), timeout (xngin_tap_timeout, or the timeout= of an xngin_response_group line).
 # TYPE xngin_tap_truncated_total counter
 xngin_tap_truncated_total{group="waf",reason="cap"} 5
 xngin_tap_truncated_total{group="waf",reason="file"} 0
