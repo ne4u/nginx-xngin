@@ -178,6 +178,11 @@ frames.
 
 ### 4.1 NOTIFY — `http-request`
 
+The steps of a request are the `xngin_group` lines of its location that match
+it: a line may have a condition (`if=`), and `break` on one that matches leaves
+out those below. The steps run in order, and each one that runs sends a NOTIFY
+of its own; a request no line matches sends none.
+
 Payload: `msg-name: STR` then a flat KV entry list. The only defined message in
 v1 is `http-request`:
 
@@ -215,7 +220,7 @@ v1 is `http-request`:
 | `vars`        | KVL          | nginx variables captured via `xngin_var` (e.g. `$ssl_client_s_dn`, GeoIP, userid) |
 | `fp-skipped`  | STR          | comma-joined names of fingerprints that were configured but could not be produced — `ch-raw`, `ja4` (covers `ja4one`), `ja4l`, `quic-tp`, `h2-fp`, `h3-fp`. Causes: a capture window overflow (h2 >8KB, h3 >2KB, CH >64KB); no memory for the `h2-fp` header block; a 0-RTT request, which precedes the client Finished `ja4l` is computed at (later requests of the connection have it); accepted 0-RTT over TCP on an HTTP/2 connection, which can leave the whole connection without `h2-fp`; an HTTP/3 request read before the client's SETTINGS, or from a client that sends none (`h3-fp`; later requests have it once the SETTINGS arrived); or the ctx-level TLS message callback being shadowed by nginx's per-SSL QUIC openssl-compat callback (then `ch-raw,ja4,ja4l` are listed and `quic-tp` is still captured via the `SSL_client_hello` accessor). Lets agents distinguish "absent" from "lost". |
 | `body-len`    | UINT64       | declared Content-Length when known        |
-| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`; no capture ran at all (e.g. a subrequest, which never reads a body; an `error_page` hop after an unbuffered upstream, `proxy_request_buffering off`, read the body or part of it; or a declared length over `xngin_body_max` under `xngin_body_uninspectable pass` in a location with more than one `xngin_group` step); or nginx failed the read part-way and `error_page` sent the request here. Over the cap, when a capture runs, BODY frames carry the first `xngin_body_max` bytes, from memory or a temporary file, ending `LAST\|TRUNCATED`. After a failed read they carry the decoded prefix nginx kept in memory, ending `LAST\|TRUNCATED`; when it kept no prefix in memory (nothing saved yet, part of the body already written to a temporary file, an unbuffered read, or freenginx, which keeps none after a failed read), and when no capture ran, the NOTIFY has no `HAS_BODY` and no BODY frame follows. A replacement an earlier step installed (`req-body`) counts as captured in full, and so does an empty chunked body read in full, `client_body_in_file_only` included (`HAS_BODY`, one empty BODY frame with `LAST`) |
+| `body-truncated` | TRUE      | present when the body was not — or will not be — captured in full: it exceeded `xngin_body_max`; no capture ran at all (e.g. a subrequest, which never reads a body; an `error_page` hop after an unbuffered upstream, `proxy_request_buffering off`, read the body or part of it; or a declared length over `xngin_body_max` under `xngin_body_uninspectable pass` for a request with more than one step); or nginx failed the read part-way and `error_page` sent the request here. Over the cap, when a capture runs, BODY frames carry the first `xngin_body_max` bytes, from memory or a temporary file, ending `LAST\|TRUNCATED`. After a failed read they carry the decoded prefix nginx kept in memory, ending `LAST\|TRUNCATED`; when it kept no prefix in memory (nothing saved yet, part of the body already written to a temporary file, an unbuffered read, or freenginx, which keeps none after a failed read), and when no capture ran, the NOTIFY has no `HAS_BODY` and no BODY frame follows. A replacement an earlier step installed (`req-body`) counts as captured in full, and so does an empty chunked body read in full, `client_body_in_file_only` included (`HAS_BODY`, one empty BODY frame with `LAST`) |
 
 `headers` is filtered by `xngin_header_include` /
 `xngin_header_exclude` when configured — sensitive values such as
@@ -297,8 +302,8 @@ refused up front, before the NOTIFY); under `pass` the engine forwards the
 first `body_max` bytes and closes the body with `LAST|TRUNCATED` (under
 `xngin_body_max 0`: one empty BODY frame), so the
 agent can decide on a partial body it is told about. A declared over-cap
-length under `pass` gets the same capped prefix in a single-step location;
-with more than one `xngin_group` step no capture runs, and each step gets a
+length under `pass` gets the same capped prefix when the request has one step;
+with more than one (async ones count) no capture runs, and each step gets a
 headers-only NOTIFY flagged `body-truncated`. `body-truncated` in
 the NOTIFY flags the cases known up front; `TRUNCATED` on the last BODY
 frame flags truncation discovered mid-stream. Agents with body rules
@@ -352,7 +357,7 @@ A request VERDICT with no `action`, or one other than `allow`, `deny` or
 `redirect`, is a protocol error and MUST be treated as `deny 500` in blocking
 mode (fail-closed semantics inside the agent decision itself), whatever
 `xngin_fail` says. A held response's VERDICT without a valid `action` is
-rejected instead and gets the step's `xngin_fail` policy (§4.5).
+rejected instead and gets the `xngin_fail` policy (§4.5).
 Every field has one set of types it counts as, the same in a request
 VERDICT, a response VERDICT and an async step's verdict (which is only
 logged): `action`, `body`, `content-type`, `location`, `req-body`,
@@ -489,8 +494,8 @@ ignored.
 Semantics — every pushed state is scoped to the agent's own group:
 
 - `ban-ip`: subsequent requests from `ip` are refused (403) in the
-  ACCESS phase — only in locations whose `xngin_group` chain includes
-  the pushing group.
+  ACCESS phase — only in locations with an `xngin_group` line of the
+  pushing group, whatever the conditions of the lines say.
 - `ban-ja4`: subsequent ClientHellos carrying `ja4` are aborted during
   the handshake — the TLS equivalent of `xngin_tls_deny`, but dynamic —
   on servers whose locations use the pushing group, picked by the
@@ -638,37 +643,41 @@ that passes them is not a drop, nor is a
 Second defined message (requires capability bit 8, `RESP`). It runs on its
 own stream, in one of two modes:
 
-- **hold** (`xngin_response on`, with `xngin_enable on`): the engine holds
+- **hold** (`xngin_response on`, or `mode=blocking` on an
+  `xngin_response_group` line; with `xngin_enable on`): the engine holds
   the response headers and sends the NOTIFY as soon as they are available —
   before anything reaches the client. Body bytes then stream to the agent
   as BODY frames while the upstream download continues (the engine keeps a
   buffered copy for release/deny), and the stream gets its own VERDICT.
-- **tap** (`xngin_response async`): the NOTIFY carries `ASYNC`, the engine
-  copies a prefix of the body to the agent, and the response goes to the
-  client as it would without the tap (§4.5.1).
+- **tap** (`xngin_response async`, or `mode=async` on the line): the
+  NOTIFY carries `ASYNC`, the engine copies a prefix of the body to the
+  agent, and the response goes to the client as it would without the tap
+  (§4.5.1).
 
 Both upstream-proxied and nginx-generated (local) responses are covered.
 Not covered: the module's own answers (deny, redirect, fail-close, IP ban
-403, cached deny, 413 for an over-cap request body, 494 for a request
-head over the agent's frame cap under `xngin_head_uninspectable`) and the page an
-`error_page` hop serves for them; responses whose body a request VERDICT
+403, cached deny, 413 for an over-cap request body, 494 for a request head
+over the agent's frame cap under `xngin_head_uninspectable`) and the page
+an `error_page` hop serves for them; responses whose body a request VERDICT
 replaced (`res-body`, `body-stream`); responses without a body (HEAD, 1xx,
-204, 304); responses assembled by the `slice` module; responses whose
-Content-Type `xngin_response_types` excludes (default: every type, in
-both modes). Main request only —
-subrequest output (SSI includes, addition-module bodies, `mirror`
-subrequests) passes to the client unseen, and the agent sees the pre-SSI
-template. Whether subrequests are inspected at the *request* (access)
-phase is governed by `xngin_internal` (default on). A subrequest's
-request VERDICT mutates no response headers or body: its
-`res-hdr-set`, `res-hdr-unset` and `res-body` apply neither to the
-subrequest's output nor to the main response (an `auth_request` agent
-cannot add `WWW-Authenticate` to the `401` this way).
+204, 304); responses assembled by the `slice` module; responses no
+`xngin_response_group` line takes. Each line may have a condition (`if=`).
+A held response goes to one group: one `http-response` stream. A tapped one
+goes to every group with an async line that takes it, one `http-response`
+stream to each (§4.5.1). Without conditions every response is taken. Main
+request only — subrequest output (SSI includes, addition-module bodies,
+`mirror` subrequests) passes to the client unseen, and the agent sees the
+pre-SSI template. Whether subrequests are inspected at the *request*
+(access) phase is governed by `xngin_internal` (default on). A subrequest's
+request VERDICT mutates no response headers or body: its `res-hdr-set`,
+`res-hdr-unset` and `res-body` apply neither to the subrequest's output nor
+to the main response (an `auth_request` agent cannot add `WWW-Authenticate`
+to the `401` this way).
 
 With a response cache (`proxy_cache` and the like) hold inspects a
 response when it is fetched and again every cached body it serves and
 would inspect when fetched (not one over the cap under
-`xngin_res_oversize pass` or outside `xngin_response_types`). A tap
+`xngin_res_oversize pass` or one that no blocking line takes). A tap
 copies a cache miss and a cached body (HIT, STALE, UPDATING,
 REVALIDATED) like any response: a miss as nginx reads it from the
 upstream, a cached body only as far as its bytes pass through memory
@@ -716,7 +725,7 @@ engine used to enforce:
 | `http-version`| STR     | request HTTP version, as in `http-request`   |
 | `method`      | STR     | original request method                      |
 | `uri`         | STR     | the client's request target, path and query, as the `http-request` NOTIFY sends it without a rewrite or internal redirect (§4.1) |
-| `request-id`  | STR     | same id as the matching `http-request`; absent when the request had none |
+| `request-id`  | STR     | same id as the matching `http-request`; absent when no `http-request` was made in the location that serves the response (no step ran there, or a cached verdict answered) |
 | `src-ip`      | IPV4 / IPV6 | client address (after `realip`); absent when it is not an IP address (a Unix-socket client) |
 | `headers`     | KVL     | response headers, lower-cased names; filtered by `xngin_header_include`/`xngin_header_exclude` except `content-encoding`, which is always sent when present at capture |
 | `content-type`| STR     | response Content-Type, when set; not filtered |
@@ -732,7 +741,10 @@ Response BODY frames follow with `LAST` on the final chunk (or a lone
 `http-request`, an agent MAY verdict before `LAST`; the engine then
 stops sending BODY frames.
 
-From here up to §4.5.1 the text applies to hold mode only.
+From here up to §4.5.1 the text applies to hold mode only. In both modes
+`xngin_timeout`, `xngin_tap_timeout` and `xngin_fail` stand for the
+`timeout=` and `fail=` of the `xngin_response_group` line that took the
+response, where it has them.
 
 A response whose declared Content-Length already exceeds
 `xngin_res_body_max` is never inspected — no `http-response` stream is
@@ -763,8 +775,8 @@ releases the `206` uninspected; it may hold the whole body
 (`Range: bytes=0-`), so under `pass` any client can skip response
 inspection. `fail` runs the `xngin_fail` policy (`503` under `fail
 close`, pass-through under `fail open`) for a `206` that would
-be held, a `multipart/byteranges` one whatever
-`xngin_response_types` lists, and for one over `xngin_res_body_max`
+be held, a `multipart/byteranges` one whatever the conditions of the
+lines say of it, and for one over `xngin_res_body_max`
 whatever `xngin_res_oversize` says (`pass` does not exempt it: the
 client picks the window's length; under `fail` the error is
 `oversize`); a `206` that would pass unheld for other reasons still
@@ -836,6 +848,11 @@ carries (its `res-hdr-set`/`res-hdr-unset` still apply). A missing
 
 #### 4.5.1 Async response tap (`xngin_response async`)
 
+Several agent groups may tap one response. Each group then has a stream
+of its own, on a conn of its own, with its own NOTIFY, BODY frames and
+end. The streams are independent, nothing in one tells of the others,
+and this section describes each of them.
+
 The engine sends the NOTIFY with `ASYNC` (+`HAS_BODY` unless the response
 declares an empty body) once the response headers have passed nginx's
 header filters, then copies the first `xngin_res_body_max` body bytes as
@@ -859,6 +876,13 @@ cache miss, `proxy_force_ranges`) is tapped from byte 0 instead: the
 NOTIFY carries `FULL_BODY`, `content-length` and `body-len` give the
 full upstream length (§4.5), and BODY frames carry the upstream body,
 not the client's window.
+
+A location that also has a blocking `xngin_response_group` line keeps
+what a hold does before there is a response, for the responses it taps
+too: `Range` is not forwarded under `xngin_res_range strip`, and 103
+Early Hints are dropped. A response whose body a request verdict
+replaced is not cached there, and response headers a verdict set before
+an internal redirect into the location are applied.
 
 The stream ends with:
 
@@ -1022,8 +1046,9 @@ engine connect → ENGINE_HELLO → AGENT_HELLO → READY
   So does a request replacement that completes but cannot be put in
   place (a body the engine did not capture, `xngin_body_inspect off`,
   or no memory to swap it in; `$xngin_error` `repl`).
-  `xngin_timeout` (on the request stream the step's own `timeout=` when
-  it has one, here and for a deny page) bounds the replacement from the
+  `xngin_timeout` (the own `timeout=` of the step or of the
+  `xngin_response_group` line when it has one, here and for a deny page)
+  bounds the replacement from the
   verdict on, each gap between frames included, also
   while the upload is still in flight: the agent gets `ABORT` then and
   the `503` answers once the upload is in. That `503` is the engine's

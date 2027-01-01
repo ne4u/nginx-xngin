@@ -150,12 +150,16 @@ Traceback (most recent call last)
   `(?m)`, `(?x)`, `(?-u)`. `--re-icase` makes every line
   case-insensitive; a line's own `(?-i)` wins.
 
-A process runs one list. A location sends its responses (taps or
-held ones) to one `xngin_response_group`, and each response to one
-conn of it, so two agents would each see only part of the traffic. To
-search phrases and regexes together, write the phrases as regexes
-(escape `.`, `(`, `[` and the like). Use `--re-file` with `(?i)` for non-ASCII case folding, or for
-a list where only some lines ignore case.
+A process runs one list. A group sends a response, tapped or held, to
+one of its agents, so two agents in one group would each see only part
+of the traffic. To search tapped responses with two lists, run two
+agents, each in a group of its own, with an `async`
+`xngin_response_group` line for each group: every group gets its own copy
+([docs/examples.md §17](../../../../docs/examples.md#17-one-response-to-several-agents)).
+A held response goes to one group only. To search phrases and regexes
+in one agent, write the phrases as regexes (escape `.`, `(`, `[` and the
+like). Use `--re-file` with `(?i)` for non-ASCII case folding, or for a
+list where only some lines ignore case.
 
 The body arrives in pieces (BODY frames, then decoder output). A phrase
 split across pieces is always found. A regex is matched against each
@@ -280,7 +284,7 @@ know is left out, never written empty. All fields are under
 | `client_ip` | the client address (`src-ip`) | the client connected over a unix socket |
 | `time_stamp` | local time of the hit, in ctime's form as ModSecurity writes it (`%a %b %e %H:%M:%S %Y`: a day below 10 is padded with a space) | never |
 | `server_id` | the agent host's name, read from `/proc/sys/kernel/hostname` once at start | it cannot be read |
-| `unique_id` | the engine's `request-id`, the same as in the request's NOTIFY | the location has no request inspection (the id is empty or not sent) |
+| `unique_id` | the engine's `request-id`, the same as in the request's NOTIFY | no `http-request` was made for it in the location that serves the response (the id is empty or not sent): for example, the location has no request inspection, no `xngin_group` line matched, the verdict came from the cache, or no agent connection was usable |
 | `is_interrupted` | `true` when the hit denied the response (a held response under `--action deny`: the client never got it), else `false` | never |
 | `request.method`, `request.uri` | the request's method, and its URI as the client sent it: with its full query string (tokens and personal data included), not normalized | never (`""` when not sent) |
 | `request.http_version` | the request's HTTP version, as the engine sends it | not sent |
@@ -789,7 +793,8 @@ to match. Give the taps a group of their own, as
 A held response's verdict waits behind the scans of the other
 responses on its conn, so the client of a held response waits for
 them too: keep held and tapped responses in separate groups, and size
-`xngin_timeout` for that wait.
+`xngin_timeout` (or `timeout=` of the `xngin_response_group` line) for
+that wait.
 
 Each open response keeps its decoder's state, which `--max-decoded`
 does not bound (up to 16 MiB for a brotli window), and the last
